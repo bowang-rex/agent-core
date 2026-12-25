@@ -108,6 +108,31 @@ def _is_departed_member_status(status: str | None) -> bool:
     return raw in _DEPARTED_STATUS_VALUES or raw.upper() in _DEPARTED_STATUS_NAMES
 
 
+def _departed_member_error(member_name: str, status: str | None, *, action: str) -> str | None:
+    """Refuse task ownership work by a member that has left or is leaving.
+
+    ``SHUTDOWN`` is final: no startup path brings the member back, so a task
+    handed to it would sit on the board with nobody to work it. A member
+    still shutting down (``SHUTDOWN_REQUESTED``) is refused as well: it may
+    settle into ``SHUTDOWN`` before the task is touched. ``DORMANT`` is not in
+    ``MEMBER_DEPARTED_STATUSES`` — a dormant member is woken by the handoff
+    and stays eligible.
+
+    Args:
+        member_name: The member the refused action would be attributed to.
+        status: The member's current persisted status.
+        action: What the member is refused, phrased for the caller's
+            operation (``"claim"``, ``"be assigned"``).
+
+    Returns:
+        The failure reason naming the member and its status, or None when the
+        member may proceed.
+    """
+    if not _is_departed_member_status(status):
+        return None
+    return f"Member {member_name} has status '{status}' and cannot {action} team tasks"
+
+
 def _safe_token(value: str, fallback: str = "item") -> str:
     normalized = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip())
     normalized = normalized.strip("._-")
@@ -292,15 +317,17 @@ class TeamTaskManager:
         return TaskOpResult.success()
 
     def _validate_claimer(self, member_name: str, member: Any) -> TaskOpResult | None:
-        """Return a failure result when ``member`` is ineligible to claim tasks."""
+        """Return a failure result when ``member`` may not claim tasks at all.
+
+        Existence, role and mode only. The departed-member gate is applied by
+        ``claim`` itself, behind its idempotent re-claim branch, so a late
+        "go claim" for a task the caller already holds stays the no-op it was
+        written to be even while the member is on its way out.
+        """
         if not member:
             return TaskOpResult.fail(f"Member {member_name} not found in team {self.team_name}")
         if member.role == TeamRole.HOST_MANAGED.value:
             return TaskOpResult.fail(f"Host-managed member {member_name} cannot claim team tasks")
-        if _is_departed_member_status(member.status):
-            return TaskOpResult.fail(
-                f"Member {member_name} has status '{member.status}' and cannot claim team tasks"
-            )
         if member.mode == MemberMode.PLAN_MODE.value:
             return TaskOpResult.fail(
                 "PLAN_MODE members must call submit_plan first; "
@@ -359,6 +386,10 @@ class TeamTaskManager:
         edges: list[tuple[str, str]] = []
         for spec in specs:
             if spec.assignee:
+                # Role only. Seeding a PENDING(assignee) row starts nothing, so
+                # a departed owner is not refused here: such a row is a stranded
+                # task the scheduler escalates to the leader, and the leader-side
+                # tools refuse a departed assignee at their own boundary.
                 owner_result = await self._validate_task_owner(spec.assignee)
                 if not owner_result.ok:
                     return TaskGraphResult.fail(owner_result.reason)
@@ -667,6 +698,15 @@ class TeamTaskManager:
             team_logger.debug(f"Task {task_id} already assigned to {assignee}; no-op")
             return TaskOpResult.success()
 
+        # Everything past the no-op hands the task to ``assignee`` — a fresh
+        # assignment, or the start of a task the same owner still holds at
+        # PENDING — so a member that has left or is leaving is refused here.
+        # Restating a task's current owner above stays a no-op, matching
+        # ``update_task`` not re-checking an unchanged assignee.
+        departed_error = _departed_member_error(assignee, member.status, action="be assigned")
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
+
         if task.assignee and task.assignee != assignee:
             return TaskOpResult.fail(
                 f"Task {task_id} is already claimed by {task.assignee}; "
@@ -725,6 +765,10 @@ class TeamTaskManager:
     async def claim(self, task_id: str) -> TaskOpResult:
         """Claim a task for the current member.
 
+        A member that has left or is leaving is refused on both paths that
+        move a task onto it; re-claiming a task it already holds stays the
+        idempotent no-op.
+
         Args:
             task_id: Task identifier.
 
@@ -760,6 +804,18 @@ class TeamTaskManager:
             return TaskOpResult.success(
                 data={"already": True, "assignee": task.assignee, "status": task.status}
             )
+
+        # A member that has left or is leaving takes no new work. The re-claim
+        # above is not new work — it restates a task the caller already holds
+        # and changes nothing, exactly like ``assign`` restating a task's
+        # current owner. Both paths that really move a task onto the member
+        # (starting a pre-assigned PENDING task, claiming from the pool) sit
+        # below this gate, so a departed member is still refused there and the
+        # task keeps its state.
+        departed_error = _departed_member_error(member_name, member.status, action="claim")
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
+
         if task.assignee == member_name and task.status == TaskStatus.PENDING.value:
             started = await self.db.task.start_task(task_id, member_name, to_status=TaskStatus.IN_PROGRESS)
             if not started:
@@ -2380,6 +2436,17 @@ class TeamTaskManager:
 
         if old_assignee == new_assignee and task.status == TaskStatus.IN_PROGRESS.value:
             return TaskOpResult.success()
+
+        # Restating the current owner above changed nothing; from here on the
+        # task really moves onto ``new_assignee``, so a member that has left or
+        # is leaving is refused. The row is read again because
+        # ``_validate_task_owner`` checks the role only.
+        new_owner = await self.db.member.get_member(new_assignee, self.team_name)
+        departed_error = _departed_member_error(
+            new_assignee, new_owner.status if new_owner else None, action="be assigned"
+        )
+        if departed_error:
+            return TaskOpResult.fail(departed_error)
 
         if task.status == TaskStatus.IN_PROGRESS.value:
             redirected = await self.db.task.redirect_working_task_to_pending(
