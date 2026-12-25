@@ -124,27 +124,47 @@ def _subprocess_tree_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
-def _adopt_process_tree(process: asyncio.subprocess.Process) -> Optional[ProcessTreeOwner]:
+async def _adopt_process_tree(process: asyncio.subprocess.Process) -> Optional[ProcessTreeOwner]:
     """Bind the freshly started agent process to the owner of its whole process tree."""
     if not _tree_ownership_enabled():
         return None
     if _running_on_windows():
-        return _adopt_windows_job(process)
+        return await _adopt_windows_job(process)
     return PosixProcessGroup(process.pid)
 
 
-def _adopt_windows_job(process: asyncio.subprocess.Process) -> WindowsProcessJobTree:
-    job = _windows_job_type()()
+async def _adopt_windows_job(process: asyncio.subprocess.Process) -> WindowsProcessJobTree:
+    job: Optional["WindowsProcessJob"] = None
+    adopted = False
     try:
+        # Creating the job can fail as well; the suspended agent must not outlive that either.
+        job = _windows_job_type()()
         job.attach(process.pid)
         job.start()
-    except OSError:
-        # The agent process was created suspended; never leave it behind unowned.
-        process.kill()
-        with contextlib.suppress(OSError):
-            job.close()
-        raise
+        adopted = True
+    finally:
+        if not adopted:
+            # The agent process was created suspended; never leave it behind unowned.
+            await _end_unowned_agent(process)
+            if job is not None:
+                with contextlib.suppress(OSError):
+                    job.close()
     return WindowsProcessJobTree(job)
+
+
+async def _end_unowned_agent(process: asyncio.subprocess.Process) -> None:
+    """End and reap an agent process that no process tree owns."""
+    with contextlib.suppress(OSError):
+        process.kill()
+    try:
+        with anyio.fail_after(_TERMINATE_TIMEOUT):
+            await process.wait()
+    except (TimeoutError, ProcessLookupError) as exc:
+        logger.warning(
+            "Could not reap the agent process that was left without a process tree",
+            pid=process.pid,
+            exception=exc,
+        )
 
 
 @dataclass
@@ -746,7 +766,7 @@ async def spawn_process(
         process=process,
         config=config,
     )
-    handle._process_tree = _adopt_process_tree(process)
+    handle._process_tree = await _adopt_process_tree(process)
 
     init_message = Message(
         type=MessageType.INPUT,

@@ -64,7 +64,7 @@ async def _spawn_tree(script: str, *, wait_for_ready: bool = False) -> tuple[Spa
         **process_manager._subprocess_tree_kwargs(),
     )
     handle = SpawnedProcessHandle(process_id="tree_under_test", process=process)
-    handle._process_tree = process_manager._adopt_process_tree(process)
+    handle._process_tree = await process_manager._adopt_process_tree(process)
     try:
         grandchild_pid = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
         if wait_for_ready:
@@ -115,6 +115,7 @@ class _FakeProcess:
         self.stdout = None
         self.stderr = None
         self.signals: list[str] = []
+        self.waits = 0
 
     def kill(self) -> None:
         self.signals.append("kill")
@@ -125,6 +126,7 @@ class _FakeProcess:
         self.returncode = -15
 
     async def wait(self) -> int:
+        self.waits += 1
         self.returncode = self.returncode if self.returncode is not None else 0
         return self.returncode
 
@@ -137,10 +139,13 @@ class _FakeJob:
     """
 
     instances: list["_FakeJob"] = []
+    fail_create: bool = False
     fail_attach: bool = False
     member: Optional[_FakeProcess] = None
 
     def __init__(self) -> None:
+        if _FakeJob.fail_create:
+            raise OSError("job creation refused")
         self.calls: list[tuple[Any, ...]] = []
         self.closed = False
         _FakeJob.instances.append(self)
@@ -174,6 +179,7 @@ class _FakeJob:
 
 def _use_windows_job(monkeypatch: pytest.MonkeyPatch, member: _FakeProcess) -> list[_FakeJob]:
     _FakeJob.instances.clear()
+    _FakeJob.fail_create = False
     _FakeJob.fail_attach = False
     _FakeJob.member = member
     monkeypatch.setattr(process_manager, "_running_on_windows", lambda: True)
@@ -401,8 +407,21 @@ class TestWindowsJobObject:
             await _spawn_fake_process(monkeypatch, member)
 
         assert member.signals == ["kill"]
+        assert member.waits == 1
         assert jobs[0].closed is True
         assert jobs[0].calls == [("attach", 4242), ("close",)]
+
+    async def test_refused_job_creation_kills_suspended_agent(self, monkeypatch):
+        member = _FakeProcess(pid=4242)
+        jobs = _use_windows_job(monkeypatch, member)
+        _FakeJob.fail_create = True
+
+        with pytest.raises(OSError, match="job creation refused"):
+            await _spawn_fake_process(monkeypatch, member)
+
+        assert member.signals == ["kill"]
+        assert member.waits == 1
+        assert jobs == []
 
 
 @pytest.mark.asyncio
