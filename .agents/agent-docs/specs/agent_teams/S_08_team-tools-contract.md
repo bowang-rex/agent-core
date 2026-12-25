@@ -37,7 +37,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/tools/` |
-| 最近一次修订日期 | 2026-12-04 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联 feature | F_10_temporary-leader-clean-team-stream-end.md、F_13_human-agent-send-message.md、F_24_agent-time-awareness.md、F_38_team-teammate-worktree-isolation-agenttool.md、F_55_create-task-atomic-graph-and-depended-by-contract.md、F_57_tool-variants-and-templated-descriptions.md、F_59_condition-named-task-state-machine-with-verify-gate.md、F_62_scheduled-dispatch-runtime-and-review-voting.md、F_64_message-channel-policy-and-content-size-guard.md、F_75_fork-context-inheritance.md、F_76_leader-progressive-policy-disclosure.md、F_82_reassign-before-a-task-starts.md、F_109_send-message-recipient-parameter-split.md、F_113_external-harness-builtin-model-selection.md、F_118_task-scoped-member-lifetime.md、F_119_scheduled-completion-handoff-via-note.md、F_120_autonomous-completion-summary-and-note.md、F_123_team-tools-direct-under-progressive-exposure.md、F_125_team-expert-catalog-and-spawn.md、F_20261022_2319_inline-member-worktree-isolation.md、F_128_scheduled-member-subtasks.md、F_129_task-revision-and-staleness.md |
 
 ## 范围 / 边界
@@ -547,6 +547,21 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
       `assignee` / `reviewer` / `max_review_rounds` / `add_blocked_by` 按"给了值即拒绝"处理。
     - `view_task`：list 行对相对父任务过期的子任务带 `[stale: parent r{父} / based on r{子}]`；get 带 `Revision:`，
       `Subtasks:` 里过期的标 `[stale]`。
+32. **已退场成员不再接活**（B_20261222_1646）。`MEMBER_DEPARTED_STATUSES`（`shut_down` / `shutdown_requested`）里的成员
+    不能把任务挂到自己名下；`DORMANT` 不在集合内，仍可被指派与认领（交接会唤醒它）。口径与 leader 侧指派校验
+    （`_retired_assignee_error`，B_10）、调度器跳过退役负责人同源。门的位置按"这次调用是否真的把任务交出去"排：
+    - `claim()`：门在幂等 re-claim 分支**之后**——成员已经持有的任务（`in_progress` / `in_review` / `completed`）迟到再
+      `claim` 仍是 no-op（结果带 `already`），两条真正把任务挂到成员名下的路径（预指派 `PENDING` 开工、公共池认领）都在
+      门之后，被拒时任务保持原状，失败原因带成员名与状态。
+    - `assign()`：门在幂等复述之后——再次点名已在执行闸的任务当前 owner 仍是 no-op，与 `update_task`「重复写当前负责人
+      不检查」一致；复述之外（新指派，或让同一 owner 名下尚未开工的 `PENDING` 任务开工）拒绝退场成员。
+    - `reassign()`：门在同一 owner 且 `in_progress` 的 no-op 之后——之后的改派真的把任务交给新 owner，因此拒绝退场的
+      新 owner（为此多读一次成员行），原 owner 与状态不变。
+    - `start_task()`：自带的退场 owner 检查与 DAO 侧 `_member_not_departed` CAS 条件不变。
+    - `add_graph()`：**不设门**——创建只落 `PENDING(assignee)`、不启动任何执行，退场 owner 名下的行是一条搁浅任务，
+      由调度器升级给 leader；leader 侧工具边界在写库前已拒绝退场的 assignee。
+    - 完成在途工作不受影响（`claim_task(status="completed")` 走 `complete()`，不经 `claim()`）；`submit_plan` 的 `PLANNING`
+      保留路径不在这道门内。
 
 ## 接口契约
 
