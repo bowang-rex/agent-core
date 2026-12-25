@@ -58,6 +58,28 @@ _EXITING_TREE_SCRIPT = (
 )
 
 
+async def _read_report(
+    process: asyncio.subprocess.Process,
+    matches: Callable[[bytes], bool],
+    timeout: float = 30.0,
+) -> bytes:
+    """Return the first reported line that matches, ignoring anything printed before it.
+
+    A started interpreter can print on its own before the script reports, so the
+    handshake looks for the line it waits for instead of demanding the first one.
+    """
+
+    async def _scan() -> bytes:
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                raise AssertionError("the process ended before reporting what the test waits for")
+            if matches(line.strip()):
+                return line
+
+    return await asyncio.wait_for(_scan(), timeout=timeout)
+
+
 async def _spawn_tree(
     script: str,
     *,
@@ -81,9 +103,9 @@ async def _spawn_tree(
         process_tree=wrap(tree) if wrap is not None else tree,
     )
     try:
-        grandchild_pid = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
+        grandchild_pid = int(await _read_report(process, bytes.isdigit))
         if wait_for_ready:
-            assert (await asyncio.wait_for(process.stdout.readline(), timeout=30)).strip() == b"ready"
+            await _read_report(process, lambda line: line == b"ready")
     except BaseException:
         # A failed handshake must not leave the started tree behind.
         await handle.force_kill()
@@ -468,7 +490,7 @@ class TestWindowsJobObject:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            assert (await asyncio.wait_for(process.stdout.readline(), timeout=30)).strip() == b"up"
+            await _read_report(process, lambda line: line == b"up")
             assert process_is_running(process.pid)
 
             with pytest.raises(OSError, match="job creation refused"):
