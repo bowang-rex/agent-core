@@ -8,7 +8,7 @@ import asyncio
 import os
 import signal
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 
@@ -52,7 +52,12 @@ _EXITING_TREE_SCRIPT = (
 )
 
 
-async def _spawn_tree(script: str, *, wait_for_ready: bool = False) -> tuple[SpawnedProcessHandle, int]:
+async def _spawn_tree(
+    script: str,
+    *,
+    wait_for_ready: bool = False,
+    wrap: Optional[Callable[[ProcessTreeOwner], ProcessTreeOwner]] = None,
+) -> tuple[SpawnedProcessHandle, int]:
     """Start a process tree through the same options and owner the spawner uses."""
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -63,8 +68,12 @@ async def _spawn_tree(script: str, *, wait_for_ready: bool = False) -> tuple[Spa
         stderr=asyncio.subprocess.PIPE,
         **process_manager._subprocess_tree_kwargs(),
     )
-    handle = SpawnedProcessHandle(process_id="tree_under_test", process=process)
-    handle._process_tree = await process_manager._adopt_process_tree(process)
+    tree = await process_manager._adopt_process_tree(process)
+    handle = SpawnedProcessHandle(
+        process_id="tree_under_test",
+        process=process,
+        process_tree=wrap(tree) if wrap is not None else tree,
+    )
     try:
         grandchild_pid = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
         if wait_for_ready:
@@ -82,6 +91,7 @@ class _RecordingTree:
     def __init__(self, tree: ProcessTreeOwner) -> None:
         self._tree = tree
         self.signals: list[int] = []
+        self.releases = 0
 
     def signal(self, sig: int) -> None:
         self.signals.append(sig)
@@ -91,6 +101,7 @@ class _RecordingTree:
         return self._tree.has_live_members()
 
     def release(self) -> None:
+        self.releases += 1
         self._tree.release()
 
 
@@ -124,6 +135,10 @@ class _FakeProcess:
     def terminate(self) -> None:
         self.signals.append("terminate")
         self.returncode = -15
+
+    def end(self, returncode: int) -> None:
+        """Record that the process ended, as closing its job or a forced signal ends it."""
+        self.returncode = returncode
 
     async def wait(self) -> int:
         self.waits += 1
@@ -174,14 +189,14 @@ class _FakeJob:
             raise OSError("job handle is already closed")
         self.closed = True
         if _FakeJob.member is not None:
-            _FakeJob.member.returncode = 1
+            _FakeJob.member.end(1)
 
 
 def _use_windows_job(monkeypatch: pytest.MonkeyPatch, member: _FakeProcess) -> list[_FakeJob]:
     _FakeJob.instances.clear()
-    _FakeJob.fail_create = False
-    _FakeJob.fail_attach = False
-    _FakeJob.member = member
+    monkeypatch.setattr(_FakeJob, "fail_create", False)
+    monkeypatch.setattr(_FakeJob, "fail_attach", False)
+    monkeypatch.setattr(_FakeJob, "member", member)
     monkeypatch.setattr(process_manager, "_running_on_windows", lambda: True)
     monkeypatch.setattr(process_manager, "_windows_job_type", lambda: _FakeJob)
     return _FakeJob.instances
@@ -226,7 +241,7 @@ class _UninspectableTree:
         self._process = process
 
     def signal(self, sig: int) -> None:
-        self._process.returncode = -9
+        self._process.end(-9)
 
     def has_live_members(self) -> bool:
         raise OSError("procfs is unavailable")
@@ -236,22 +251,23 @@ class _UninspectableTree:
 
 
 class _ReleasingTree:
-    """Tree owner that is dropped by another coroutine while it is still being polled."""
+    """Tree owner that is released again while it is still being polled, as a concurrent release would."""
 
-    def __init__(self, handle: SpawnedProcessHandle) -> None:
-        self._handle = handle
+    def __init__(self, process: _FakeProcess) -> None:
+        self._process = process
         self.polls = 0
+        self.releases = 0
 
     def signal(self, sig: int) -> None:
-        self._handle.process.returncode = -9
+        self._process.end(-9)
 
     def has_live_members(self) -> bool:
         self.polls += 1
-        self._handle._release_process_tree()
+        self.release()
         return self.polls < 2
 
     def release(self) -> None:
-        return None
+        self.releases += 1
 
 
 @pytest.mark.asyncio
@@ -267,7 +283,7 @@ class TestForcePathsEndProcessTree:
 
             assert not handle.is_alive
             assert not process_is_running(grandchild_pid)
-            assert handle._process_tree is None
+            assert handle.process_tree.has_live_members() is False
         finally:
             kill_if_running(grandchild_pid)
             if handle.is_alive:
@@ -287,13 +303,15 @@ class TestForcePathsEndProcessTree:
 
     async def test_grandchild_ignoring_sigterm_gets_the_forced_kill(self, monkeypatch):
         monkeypatch.setattr(process_manager, "_TERMINATE_TIMEOUT", 0.5)
-        handle, grandchild_pid = await _spawn_tree(_STUBBORN_TREE_SCRIPT, wait_for_ready=True)
-        recording_tree = _RecordingTree(handle._process_tree)
-        handle._process_tree = recording_tree
+        handle, grandchild_pid = await _spawn_tree(
+            _STUBBORN_TREE_SCRIPT,
+            wait_for_ready=True,
+            wrap=_RecordingTree,
+        )
         try:
             assert await handle._force_terminate() is False
 
-            assert recording_tree.signals == [signal.SIGTERM, signal.SIGKILL]
+            assert handle.process_tree.signals == [signal.SIGTERM, signal.SIGKILL]
             assert not handle.is_alive
             assert not process_is_running(grandchild_pid)
         finally:
@@ -303,7 +321,7 @@ class TestForcePathsEndProcessTree:
 
     async def test_process_group_reports_live_members(self):
         handle, grandchild_pid = await _spawn_tree(_TREE_SCRIPT)
-        group = handle._process_tree
+        group = handle.process_tree
         assert isinstance(group, PosixProcessGroup)
         try:
             assert group.has_live_members() is True
@@ -317,11 +335,11 @@ class TestForcePathsEndProcessTree:
                 await handle.force_kill()
 
     async def test_completion_releases_process_group(self):
-        handle, grandchild_pid = await _spawn_tree(_EXITING_TREE_SCRIPT)
+        handle, grandchild_pid = await _spawn_tree(_EXITING_TREE_SCRIPT, wrap=_RecordingTree)
         try:
             assert await handle.wait_for_completion() == 0
 
-            assert handle._process_tree is None
+            assert handle.process_tree.releases == 1
         finally:
             kill_if_running(grandchild_pid)
 
@@ -333,8 +351,8 @@ class TestPosixSpawnOptions:
         handle, kwargs = await _spawn_fake_process(monkeypatch, _FakeProcess(pid=4242))
 
         assert kwargs["start_new_session"] is True
-        assert isinstance(handle._process_tree, PosixProcessGroup)
-        assert handle._process_tree._pgid == 4242
+        assert isinstance(handle.process_tree, PosixProcessGroup)
+        assert handle.process_tree.pgid == 4242
 
     async def test_disabled_tree_ownership_keeps_the_agent_process_alone(self, monkeypatch):
         monkeypatch.setenv("JW_START_NEW_SESSION", "0")
@@ -342,7 +360,7 @@ class TestPosixSpawnOptions:
         handle, kwargs = await _spawn_fake_process(monkeypatch, process)
 
         assert "start_new_session" not in kwargs
-        assert handle._process_tree is None
+        assert handle.process_tree is None
 
         await handle.force_kill()
 
@@ -359,7 +377,7 @@ class TestWindowsJobObject:
 
         assert kwargs["creationflags"] == 0x08000004
         assert "start_new_session" not in kwargs
-        assert isinstance(handle._process_tree, WindowsProcessJobTree)
+        assert isinstance(handle.process_tree, WindowsProcessJobTree)
         assert len(jobs) == 1
         assert jobs[0].calls == [("attach", 4242), ("start",)]
 
@@ -371,9 +389,10 @@ class TestWindowsJobObject:
         await handle.force_kill()
 
         assert not handle.is_alive
-        assert handle._process_tree is None
         assert jobs[0].closed is True
-        # The job is closed once and never queried again.
+        # The job is closed once and never queried again, not even by a repeated release.
+        await handle.wait_for_completion()
+        assert handle.process_tree.has_live_members() is False
         assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
 
     async def test_forced_terminate_closes_job_once(self, monkeypatch):
@@ -384,7 +403,7 @@ class TestWindowsJobObject:
         assert await handle._force_terminate() is False
 
         assert not handle.is_alive
-        assert handle._process_tree is None
+        assert handle.process_tree.has_live_members() is False
         assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
 
     async def test_completion_releases_job(self, monkeypatch):
@@ -394,14 +413,14 @@ class TestWindowsJobObject:
 
         assert await handle.wait_for_completion() == 0
 
-        assert handle._process_tree is None
+        assert handle.process_tree.has_live_members() is False
         assert jobs[0].closed is True
         assert jobs[0].calls == [("attach", 4242), ("start",), ("close",)]
 
     async def test_refused_job_assignment_kills_suspended_agent(self, monkeypatch):
         member = _FakeProcess(pid=4242)
         jobs = _use_windows_job(monkeypatch, member)
-        _FakeJob.fail_attach = True
+        monkeypatch.setattr(_FakeJob, "fail_attach", True)
 
         with pytest.raises(OSError, match="job assignment refused"):
             await _spawn_fake_process(monkeypatch, member)
@@ -414,7 +433,7 @@ class TestWindowsJobObject:
     async def test_refused_job_creation_kills_suspended_agent(self, monkeypatch):
         member = _FakeProcess(pid=4242)
         jobs = _use_windows_job(monkeypatch, member)
-        _FakeJob.fail_create = True
+        monkeypatch.setattr(_FakeJob, "fail_create", True)
 
         with pytest.raises(OSError, match="job creation refused"):
             await _spawn_fake_process(monkeypatch, member)
@@ -428,8 +447,11 @@ class TestWindowsJobObject:
 class TestSignalFallbacks:
     async def test_unsignalable_tree_falls_back_to_agent_process(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(process_id="fallback", process=process)
-        handle._process_tree = _UnsignalableTree(PermissionError("group not signalable"))
+        handle = SpawnedProcessHandle(
+            process_id="fallback",
+            process=process,
+            process_tree=_UnsignalableTree(PermissionError("group not signalable")),
+        )
 
         handle._signal_process_tree(signal.SIGTERM)
 
@@ -440,33 +462,34 @@ class TestSignalFallbacks:
         assert process.signals == ["terminate", "kill"]
 
     async def test_vanished_tree_reports_already_terminated(self):
-        handle = SpawnedProcessHandle(process_id="vanished", process=_FakeProcess())
         tree = _UnsignalableTree(ProcessLookupError("group is gone"))
-        handle._process_tree = tree
+        handle = SpawnedProcessHandle(process_id="vanished", process=_FakeProcess(), process_tree=tree)
 
         await handle.force_kill()
 
         assert tree.released is True
-        assert handle._process_tree is None
+        assert handle.process_tree is tree
 
     async def test_uninspectable_tree_does_not_block_the_kill(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(process_id="uninspectable", process=process)
-        handle._process_tree = _UninspectableTree(process)
+        handle = SpawnedProcessHandle(
+            process_id="uninspectable",
+            process=process,
+            process_tree=_UninspectableTree(process),
+        )
 
         await handle.force_kill()
 
         assert not handle.is_alive
-        assert handle._process_tree is None
 
-    async def test_tree_dropped_between_polls_does_not_break_the_kill(self):
+    async def test_tree_released_between_polls_does_not_break_the_kill(self):
         process = _FakeProcess()
-        handle = SpawnedProcessHandle(process_id="concurrent", process=process)
-        tree = _ReleasingTree(handle)
-        handle._process_tree = tree
+        tree = _ReleasingTree(process)
+        handle = SpawnedProcessHandle(process_id="concurrent", process=process, process_tree=tree)
 
         await handle.force_kill()
 
         assert tree.polls == 2
         assert not handle.is_alive
-        assert handle._process_tree is None
+        # Released by both polls and by the kill itself; every release stays harmless.
+        assert tree.releases == 3

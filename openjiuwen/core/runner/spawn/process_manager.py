@@ -43,7 +43,11 @@ class ProcessTreeOwner(Protocol):
         """Return whether any member still runs; members that exited but await reaping do not count."""
 
     def release(self) -> None:
-        """Drop the OS resource behind the tree once the agent process has exited."""
+        """Drop the OS resource behind the tree once the agent process has exited.
+
+        A handle may release its tree more than once, so releasing an already
+        released tree must stay harmless.
+        """
 
 
 class PosixProcessGroup:
@@ -58,6 +62,11 @@ class PosixProcessGroup:
     def __init__(self, pgid: int) -> None:
         self._pgid = pgid
 
+    @property
+    def pgid(self) -> int:
+        """The process group the tree owns."""
+        return self._pgid
+
     def signal(self, sig: int) -> None:
         os.killpg(self._pgid, sig)
 
@@ -66,7 +75,9 @@ class PosixProcessGroup:
 
         return bool(_posix_members(self._pgid))
 
-    def release(self) -> None:
+    @staticmethod
+    def release() -> None:
+        """Nothing to release on POSIX: the group ends together with its last member."""
         return None
 
 
@@ -78,7 +89,9 @@ class WindowsProcessJobTree:
     """
 
     def __init__(self, job: "WindowsProcessJob") -> None:
-        self._job: Optional["WindowsProcessJob"] = job
+        # The live job sits in a one-element list: releasing takes it out, so a repeated
+        # release has nothing left to close and no query reaches a closed handle.
+        self._jobs: list["WindowsProcessJob"] = [job]
 
     def signal(self, sig: int) -> None:
         """End the whole job; Windows cannot deliver *sig* to a process tree on its own."""
@@ -86,15 +99,15 @@ class WindowsProcessJobTree:
         self.release()
 
     def has_live_members(self) -> bool:
-        if self._job is None:
+        if not self._jobs:
             # Closing a job that kills on close already ended every member.
             return False
-        return not self._job.is_empty()
+        return not self._jobs[0].is_empty()
 
     def release(self) -> None:
-        job, self._job = self._job, None
-        if job is not None:
-            job.close()
+        """Close the job once; a released tree has nothing left to close."""
+        if self._jobs:
+            self._jobs.pop().close()
 
 
 def _tree_ownership_enabled() -> bool:
@@ -184,6 +197,9 @@ class SpawnedProcessHandle:
     The handle owns the process tree of the spawned agent: ``force_kill`` and the forced
     fallback of ``shutdown`` end the agent process together with every process it started.
 
+    ``process_tree`` is the owner of that tree. It stays attached after the tree has been
+    released, so releasing it again must stay harmless.
+
     Provides async methods for communication, health checking, and shutdown.
     When consecutive health check failures reach ``max_health_failures``,
     the optional ``on_unhealthy`` callback is invoked once.
@@ -199,7 +215,7 @@ class SpawnedProcessHandle:
     _shutdown_requested: bool = field(default=False, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
     _unhealthy_fired: bool = field(default=False, repr=False)
-    _process_tree: Optional[ProcessTreeOwner] = field(default=None, repr=False)
+    process_tree: Optional[ProcessTreeOwner] = field(default=None, repr=False)
 
     @property
     def is_alive(self) -> bool:
@@ -620,8 +636,7 @@ class SpawnedProcessHandle:
 
     def _signal_process_tree(self, sig: int) -> None:
         """Deliver *sig* to the agent process together with every process it started."""
-        # Bound once: a concurrent release may drop the tree while this runs.
-        tree = self._process_tree
+        tree = self.process_tree
         if tree is None:
             self._signal_process(sig)
             return
@@ -666,7 +681,7 @@ class SpawnedProcessHandle:
 
     async def _settle_process_tree(self) -> None:
         """Wait, bounded, for the rest of the tree to finish exiting once the agent process is gone."""
-        if self._process_tree is None:
+        if self.process_tree is None:
             return
 
         try:
@@ -680,8 +695,7 @@ class SpawnedProcessHandle:
 
     async def _wait_tree_members_exit(self) -> None:
         """Return once no process of the tree runs any more; members awaiting reaping do not count."""
-        # Bound once: a concurrent release may drop the tree while this polls.
-        tree = self._process_tree
+        tree = self.process_tree
         if tree is None:
             return
 
@@ -697,7 +711,7 @@ class SpawnedProcessHandle:
 
     def _release_process_tree(self) -> None:
         """Drop the OS resource behind the tree once the agent process has exited."""
-        tree, self._process_tree = self._process_tree, None
+        tree = self.process_tree
         if tree is None:
             return
 
@@ -765,8 +779,8 @@ async def spawn_process(
         process_id=process_id,
         process=process,
         config=config,
+        process_tree=await _adopt_process_tree(process),
     )
-    handle._process_tree = await _adopt_process_tree(process)
 
     init_message = Message(
         type=MessageType.INPUT,
