@@ -182,8 +182,6 @@ class SpawnedProcessHandle:
                 if message is None:
                     break
                 self._route_message(message)
-        except asyncio.CancelledError:
-            raise
         except (OSError, ValueError) as e:
             logger.error(
                 f"Error reading stdout of process {self.process_id}",
