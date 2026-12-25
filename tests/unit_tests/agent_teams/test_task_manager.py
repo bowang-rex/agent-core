@@ -2920,3 +2920,198 @@ async def test_start_task_and_assigned_claim_reject_interleaved_shutdown_request
     after = await task_manager.get("race-sched-1")
     assert after.status == TaskStatus.PENDING.value
     assert after.assignee == "member1"
+
+
+# ---------------------------------------------------------------------------
+# Departed members: no new work, while restating what they already hold stays
+# the no-op it was written to be.
+# ---------------------------------------------------------------------------
+
+
+#: The two "member is on its way out" statuses. Kept literal on purpose: a
+#: regression test must pin the behaviour, not inherit whatever the production
+#: constant happens to hold.
+_DEPARTED_MEMBER_STATUSES = [MemberStatus.SHUTDOWN.value, MemberStatus.SHUTDOWN_REQUESTED.value]
+
+
+async def _retire_member1(db, status: str) -> None:
+    """Move the fixture's ``member1`` from BUSY into the departed ``status``."""
+    assert await db.member.update_member_status(
+        "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+    )
+    if status == MemberStatus.SHUTDOWN.value:
+        assert await db.member.update_member_status("member1", "test_team", status)
+
+
+class TestDepartedMemberTaskGate:
+    """A member that has left or is leaving takes no new team tasks."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    @pytest.mark.parametrize(
+        "held_status",
+        [TaskStatus.IN_PROGRESS.value, TaskStatus.IN_REVIEW.value, TaskStatus.COMPLETED.value],
+    )
+    async def test_late_reclaim_of_a_task_the_member_already_holds_stays_a_no_op(
+        self, task_manager, db, departed, held_status
+    ):
+        """A late "go claim" for a task the departed member already holds changes nothing."""
+        task = await task_manager.add(title="Held", content="c")
+        assert (await task_manager.claim(task.task_id)).ok
+        if held_status == TaskStatus.IN_REVIEW.value:
+            assert await db.task.update_task_status(task.task_id, held_status)
+        elif held_status == TaskStatus.COMPLETED.value:
+            assert (await task_manager.complete(task.task_id)).ok
+        await _retire_member1(db, departed)
+
+        result = await task_manager.claim(task.task_id)
+
+        assert result.ok, result.reason
+        assert result.data["already"] is True
+        after = await task_manager.get(task.task_id)
+        assert after.status == held_status
+        assert after.assignee == "member1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    @pytest.mark.usefixtures("member2")
+    async def test_departed_member_takes_no_new_work(self, task_manager, db, message_bus, departed):
+        """Both claim paths that move a task onto the member stay refused."""
+        pool = await task_manager.add(title="Pool", content="c")
+        assigned = await task_manager.add_graph(
+            [TaskGraphSpec(title="Assigned", content="c", assignee="member1")]
+        )
+        assert assigned.ok
+        await _retire_member1(db, departed)
+
+        pool_claim = await task_manager.claim(pool.task_id)
+        assigned_claim = await task_manager.claim(assigned.tasks[0].task_id)
+
+        assert not pool_claim.ok and departed in pool_claim.reason
+        assert not assigned_claim.ok and departed in assigned_claim.reason
+        pool_after = await task_manager.get(pool.task_id)
+        assert (pool_after.status, pool_after.assignee) == (TaskStatus.PENDING.value, None)
+        assigned_after = await task_manager.get(assigned.tasks[0].task_id)
+        assert (assigned_after.status, assigned_after.assignee) == (TaskStatus.PENDING.value, "member1")
+
+        # The untouched pool task is still there for a live member to pick up.
+        other = TeamTaskManager(
+            team_name="test_team", member_name="member2", db=db, messager=message_bus
+        )
+        assert (await other.claim(pool.task_id)).ok
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("status", [MemberStatus.READY.value, MemberStatus.DORMANT.value])
+    async def test_live_and_dormant_members_still_claim(self, task_manager, db, status):
+        """The gate stays narrow: a ready or a dormant member claims as before."""
+        task = await task_manager.add(title="Pool", content="c")
+        if status == MemberStatus.DORMANT.value:
+            assert await db.member.update_member_status(
+                "member1", "test_team", MemberStatus.SHUTDOWN_REQUESTED.value
+            )
+        assert await db.member.update_member_status("member1", "test_team", status)
+
+        result = await task_manager.claim(task.task_id)
+
+        assert result.ok, result.reason
+        after = await task_manager.get(task.task_id)
+        assert (after.status, after.assignee) == (TaskStatus.IN_PROGRESS.value, "member1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    async def test_assign_to_departed_member_is_rejected_and_task_stays_unassigned(
+        self, task_manager, db, departed
+    ):
+        """Handing a pool task to a departed member is refused; the task stays claimable."""
+        task = await task_manager.add(title="Pool", content="c")
+        await _retire_member1(db, departed)
+
+        result = await task_manager.assign(task.task_id, "member1")
+
+        assert not result.ok
+        assert "member1" in result.reason and departed in result.reason
+        after = await task_manager.get(task.task_id)
+        assert (after.status, after.assignee) == (TaskStatus.PENDING.value, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    async def test_assign_restating_the_departed_owner_at_its_entry_gate_stays_a_no_op(
+        self, task_manager, db, departed
+    ):
+        """Naming a task's current owner again hands nothing over, so it stays a no-op."""
+        task = await task_manager.add(title="Held", content="c")
+        assert (await task_manager.claim(task.task_id)).ok
+        await _retire_member1(db, departed)
+
+        result = await task_manager.assign(task.task_id, "member1")
+
+        assert result.ok, result.reason
+        after = await task_manager.get(task.task_id)
+        assert (after.status, after.assignee) == (TaskStatus.IN_PROGRESS.value, "member1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    async def test_assign_restating_the_departed_owner_of_an_unstarted_task_is_rejected(
+        self, task_manager, db, departed
+    ):
+        """The same restatement on a task its owner never started would really start it."""
+        created = await task_manager.add_graph(
+            [TaskGraphSpec(title="Assigned", content="c", assignee="member1")]
+        )
+        assert created.ok
+        task_id = created.tasks[0].task_id
+        await _retire_member1(db, departed)
+
+        result = await task_manager.assign(task_id, "member1")
+
+        assert not result.ok
+        assert "member1" in result.reason and departed in result.reason
+        after = await task_manager.get(task_id)
+        assert (after.status, after.assignee) == (TaskStatus.PENDING.value, "member1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    @pytest.mark.usefixtures("member2")
+    async def test_reassign_to_departed_member_is_rejected_and_task_keeps_its_owner(
+        self, task_manager, db, departed
+    ):
+        """A hand-over onto a departed member is refused; the current owner keeps the task."""
+        created = await task_manager.add_graph(
+            [TaskGraphSpec(title="Owned", content="c", assignee="member2")]
+        )
+        assert created.ok
+        task_id = created.tasks[0].task_id
+        await _retire_member1(db, departed)
+
+        result = await task_manager.reassign(task_id, "member1")
+
+        assert not result.ok
+        assert "member1" in result.reason and departed in result.reason
+        after = await task_manager.get(task_id)
+        assert (after.status, after.assignee) == (TaskStatus.PENDING.value, "member2")
+
+    @pytest.mark.asyncio
+    @pytest.mark.level0
+    @pytest.mark.parametrize("departed", _DEPARTED_MEMBER_STATUSES)
+    async def test_add_graph_still_seeds_a_task_for_a_departed_owner(self, task_manager, db, departed):
+        """Creation starts nothing: the row stays a stranded task for the scheduler to escalate."""
+        await _retire_member1(db, departed)
+
+        created = await task_manager.add_graph(
+            [TaskGraphSpec(title="Orphan", content="c", assignee="member1")]
+        )
+
+        assert created.ok, created.reason
+        task_id = created.tasks[0].task_id
+        seeded = await task_manager.get(task_id)
+        assert (seeded.status, seeded.assignee) == (TaskStatus.PENDING.value, "member1")
+        assert not (await task_manager.start_task(task_id)).ok
+        assert not (await task_manager.claim(task_id)).ok
+        assert (await task_manager.get(task_id)).status == TaskStatus.PENDING.value
