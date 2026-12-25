@@ -39,6 +39,12 @@ _STUBBORN_TREE_SCRIPT = (
     "print(grandchild.pid, flush=True)\n"
     "time.sleep(120)\n"
 )
+# Reports that it runs and then stays alive, like an agent that was started before its tree owner exists.
+_STARTED_AGENT_SCRIPT = (
+    "import time\n"
+    "print('up', flush=True)\n"
+    "time.sleep(120)\n"
+)
 # Starts a grandchild without inherited pipes and exits right away, leaving it behind.
 _EXITING_TREE_SCRIPT = (
     "import subprocess, sys\n"
@@ -441,6 +447,39 @@ class TestWindowsJobObject:
         assert member.signals == ["kill"]
         assert member.waits == 1
         assert jobs == []
+
+    async def test_refused_job_creation_ends_a_started_agent(self, monkeypatch):
+        """A real agent process must not outlive a job that cannot be created."""
+
+        class _RefusingJob:
+            def __init__(self) -> None:
+                raise OSError("job creation refused")
+
+        monkeypatch.setattr(process_manager, "_tree_ownership_enabled", lambda: True)
+        monkeypatch.setattr(process_manager, "_running_on_windows", lambda: True)
+        monkeypatch.setattr(process_manager, "_windows_job_type", lambda: _RefusingJob)
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            _STARTED_AGENT_SCRIPT,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert (await asyncio.wait_for(process.stdout.readline(), timeout=30)).strip() == b"up"
+            assert process_is_running(process.pid)
+
+            with pytest.raises(OSError, match="job creation refused"):
+                await process_manager._adopt_process_tree(process)
+
+            assert process.returncode is not None
+            assert not process_is_running(process.pid)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
 
 
 @pytest.mark.asyncio
