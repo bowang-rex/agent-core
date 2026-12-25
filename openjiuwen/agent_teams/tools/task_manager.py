@@ -1573,6 +1573,10 @@ class TeamTaskManager:
         """Snapshot a member execution plan file and reserve the task as PLANNING.
 
         Without an effective local file policy, only managed sources are allowed.
+        Enforces the one-active-task-per-member invariant before anything is
+        written: the member must not already hold another active
+        (PLANNING / IN_PROGRESS / IN_REVIEW) task. The probe runs inside the
+        plan index lock, next to the reservation it guards.
         """
         member_name = self.member_name
         member = await self.db.member.get_member(member_name, self.team_name)
@@ -1664,6 +1668,26 @@ class TeamTaskManager:
             }
 
         async with self._plan_index_lock():
+            # One active task per member (PLANNING / IN_PROGRESS / IN_REVIEW), the
+            # same invariant start_task enforces: submit_plan reserves the task in
+            # the plan gate, so a member holding another active task must finish it
+            # first. ``task_id`` is excluded so re-planning the task already held
+            # (re-submit after a reject) is not a conflict. The probe sits inside
+            # the index lock with the reservation it guards: members run in their
+            # own processes, so a submission racing another one (or an approval)
+            # would otherwise read an active set that does not yet contain the
+            # task the other side is reserving, and both would pass the gate.
+            busy_task_id = await self.get_other_active_task_id(member_name, task_id)
+            if busy_task_id:
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "status": task.status,
+                    "message": (
+                        f"Member {member_name} already has an active task {busy_task_id}; "
+                        f"finish it before submitting a plan for {task_id}"
+                    ),
+                }
             if self._read_plan_index(plan_id):
                 return {
                     "success": False,
@@ -2240,10 +2264,11 @@ class TeamTaskManager:
         ``exclude_task_id``, or None.
 
         Backs the one-active-task-per-member invariant enforced at the tool
-        boundary: a claim / leader assignment / scheduler start is rejected
-        when this returns a task id. "Active" spans the three owned non-terminal
+        boundary: a claim / leader assignment / scheduler start / plan
+        submission / plan approval is rejected when this returns a task id.
+        "Active" spans the three owned non-terminal
         conditions — ``PLANNING`` / ``IN_PROGRESS`` / ``IN_REVIEW``. ``exclude_task_id``
-        keeps an idempotent re-claim / re-assign / re-start of the same task
+        keeps an idempotent re-claim / re-assign / re-start / re-plan of the same task
         from being flagged as a conflict. Probes a single ``task_id`` column
         (``LIMIT 1``) at the DB layer rather than reading the member's full
         active set.
@@ -2433,6 +2458,11 @@ class TeamTaskManager:
         keeps the task in PLANNING so the member can revise and resubmit a
         new plan id.
 
+        Approval enforces the one-active-task-per-member invariant: it is
+        refused while the member already holds another active
+        (PLANNING / IN_PROGRESS / IN_REVIEW) task. A rejection is always
+        allowed since it changes no task status.
+
         Args:
             plan_id: Exact member plan submission identifier to review.
 
@@ -2506,6 +2536,16 @@ class TeamTaskManager:
             }
 
             if approved:
+                # One active task per member (PLANNING / IN_PROGRESS / IN_REVIEW):
+                # approval moves this task to IN_PROGRESS, so the owner must not
+                # already hold another active task. ``task_id`` is excluded, the
+                # task being approved is the one this decision is about.
+                busy_task_id = await self.get_other_active_task_id(existing.assignee, task_id)
+                if busy_task_id:
+                    return TaskOpResult.fail(
+                        f"Member {existing.assignee} already has an active task {busy_task_id}; "
+                        f"finish it before approving the plan for {task_id}"
+                    )
                 task = await self.db.task.approve_plan_task(task_id)
                 if not task:
                     return TaskOpResult.fail(f"Task {task_id} could not transition to plan_approved")

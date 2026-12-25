@@ -18,7 +18,7 @@ author_email: weichenhao3@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `schema/blueprint.py`、`runtime/team_plan.py`、`harness.py`、`tools/team_tools.py`、`tools/task_manager.py`、`schema/events.py` |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联 feature | `F_21_team-plan.md` |
 
 ## 范围 / 边界
@@ -132,7 +132,7 @@ Team-level plan 的顺序必须是：
 5. 解析并校验 `plan_path`。先用 `expanduser()` 和 `resolve()` 归一化 `..` 与符号链接，再校验真实路径。受限成员使用本地文件操作实际生效的根目录，未限域的本地成员使用已初始化的 Agent workspace、项目根、cwd 和团队工作区。策略不可用或上下文未初始化时，只允许受管计划目录。所有成员都可以从受管目录重提现有快照。越界时在读取前失败。
 6. 如果任务仍是 `PENDING`：
    - `scheduled` 模式不启动任务，返回 `status=pending` 的待调度结果；`PENDING(assignee)` 的启动由调度器负责，`submit_plan` 不写计划、不发 `TaskPlanRequestEvent`，成员收到开工交接后重新提交。`PENDING` 且 `assignee` 为空时返回失败，提示先由 Leader 分配负责人；成员不得在 `submit_plan` 中自行 claim。
-7. 持有计划索引的跨进程锁并拒绝重复 `plan_id`。仍在 `PLANNING` 的任务须重新核对状态和负责人。
+7. 持有计划索引的跨进程锁，并在锁内首先校验一成员至多一个活跃任务：该 member 名下不得持有除本任务之外的活跃任务（`{PLANNING, IN_PROGRESS, IN_REVIEW}`），经 `get_other_active_task_id(member, exclude_task_id=本任务)` 探测，命中即拒绝并提示先完成该任务；排除本任务使同一任务的 re-plan（驳回后重新提交）不受影响。探测与它守护的预留同处这把锁内：成员各自独立进程，锁外探测会读到尚未包含对方正在预留的任务的活跃集，并发提交于是同时通过闸门。此步先于锁内任何快照写入与状态迁移。然后拒绝重复 `plan_id`；仍在 `PLANNING` 的任务须重新核对状态和负责人。
 8. 在锁内将 Markdown 复制到受管快照路径：
    - 目标目录必须位于受管计划目录内，逐级检查目录链未被符号链接/junction 重定向；
    - 写入先落到同目录临时文件，再原子替换目标路径，避免跟随目标位置预置的符号链接；
@@ -157,10 +157,11 @@ Team-level plan 的顺序必须是：
 2. 拒绝不存在、已审批、过期或与任务状态不一致的 plan。
 3. 要求关联任务当前为 `CLAIMED`。
 4. 要求 `member_plan_md` 快照文件存在。
-5. `approved=True` 时，将任务推进到 `PLAN_APPROVED`。
-6. `approved=False` 时，任务保持 `CLAIMED`，成员必须用新的 `plan_id` 重新提交。
-7. 更新 `plans/index.json`。
-8. 发布 `TaskPlanResponseEvent`。
+5. `approved=True` 时，在计划索引锁内校验一成员至多一个活跃任务：任务 owner 名下不得持有除本任务之外的活跃任务（`{PLANNING, IN_PROGRESS, IN_REVIEW}`），经 `get_other_active_task_id(owner, exclude_task_id=本任务)` 探测，命中即拒绝审批、不改任务状态与计划索引、不发 `TaskPlanResponseEvent`。`approved=False`（驳回）不改任务状态，不受此校验限制。
+6. `approved=True` 时，将任务推进到 `PLAN_APPROVED`。
+7. `approved=False` 时，任务保持 `CLAIMED`，成员必须用新的 `plan_id` 重新提交。
+8. 更新 `plans/index.json`。
+9. 发布 `TaskPlanResponseEvent`。
 
 `task_id` 仍然需要保留，因为它表达计划属于哪条任务、任务由谁认领以及后续完成哪个任务；但审批主 key 必须是 `plan_id`。
 
